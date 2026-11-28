@@ -80,6 +80,12 @@ Two independent limits cap how long `Retry` runs, and they behave differently:
 
 `WithMaxElapsedTime` defaults to 15 minutes, so **both limits are active unless you override it** — pass `backoff.WithMaxElapsedTime(0)` to rely solely on the context.
 
+### Rate limiting and `Retry-After`
+
+Return `backoff.RetryAfter(d, err)` from an operation to honor a server's `Retry-After` hint. `d` is a **lower bound**: `Retry` waits for the longer of `d` and the backoff policy's delay. The policy is not reset, so a gateway that always sends `Retry-After: 1` cannot pin retries to one second; the exponential delay keeps growing. A zero or negative `d` imposes no lower bound, so it cannot turn the loop into a busy loop.
+
+The elapsed-time budget remains independent of the rate-limit signal. If the wait would overrun `WithMaxElapsedTime`, `Retry` stops with `ErrMaxElapsedTime` (the budget) while `RetryError.LastErr` keeps the rate-limit error (or the `RetryAfterError` when no cause was supplied).
+
 ## Contributing
 
 * I would like to keep this library as small as possible.

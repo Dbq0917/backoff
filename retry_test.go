@@ -478,8 +478,8 @@ func TestRetryNotify(t *testing.T) {
 }
 
 func TestRetryAfter(t *testing.T) {
-	// A RetryAfterError overrides the next wait with its own duration and
-	// resets the backoff policy.
+	// A RetryAfterError sets a lower bound on the next wait. A longer policy
+	// delay is kept, and the policy is not reset.
 	const retryAfter = 42 * time.Second
 	bo := &countingBackOff{}
 	tm := &spyTimer{}
@@ -503,9 +503,92 @@ func TestRetryAfter(t *testing.T) {
 	if len(tm.starts) != 1 || tm.starts[0] != retryAfter {
 		t.Errorf("timer waits = %v, want a single wait of %v", tm.starts, retryAfter)
 	}
-	// Reset is called once at the start of Retry and again because of RetryAfter.
-	if bo.resets != 2 {
-		t.Errorf("BackOff.Reset called %d times, want 2 (initial + RetryAfter)", bo.resets)
+	// Reset is called once at the start of Retry; RetryAfter does not reset it.
+	if bo.resets != 1 {
+		t.Errorf("BackOff.Reset called %d times, want 1 (initial only)", bo.resets)
+	}
+	if bo.nexts != 1 {
+		t.Errorf("BackOff.NextBackOff called %d times, want 1", bo.nexts)
+	}
+}
+
+func TestRetryAfterIsLowerBound(t *testing.T) {
+	tests := []struct {
+		name     string
+		backoff  time.Duration
+		after    time.Duration
+		wantWait time.Duration
+	}{
+		{"server waits longer than policy", 500 * time.Millisecond, 2 * time.Second, 2 * time.Second},
+		{"policy waits longer than server", 3 * time.Second, 2 * time.Second, 3 * time.Second},
+		{"equal delays", 2 * time.Second, 2 * time.Second, 2 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tm := &spyTimer{}
+			calls := 0
+			_, err := Retry(context.Background(),
+				func() (int, error) {
+					calls++
+					if calls == 1 {
+						return 0, RetryAfter(tt.after, errors.New("rate limited"))
+					}
+					return 1, nil
+				},
+				WithBackOff(NewConstantBackOff(tt.backoff)),
+				WithMaxElapsedTime(0),
+				withTimer(tm),
+			)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(tm.starts) != 1 || tm.starts[0] != tt.wantWait {
+				t.Errorf("timer waits = %v, want a single wait of %v", tm.starts, tt.wantWait)
+			}
+		})
+	}
+}
+
+func TestRetryAfterKeepsBackOffGrowing(t *testing.T) {
+	// Repeated rate limits with the same advertised delay must not pin the
+	// wait at that delay: the policy keeps advancing and its delay eventually
+	// exceeds the lower bound.
+	bo := NewExponentialBackOff()
+	bo.InitialInterval = 100 * time.Millisecond
+	bo.Multiplier = 2
+	bo.RandomizationFactor = 0
+	bo.MaxInterval = 10 * time.Second
+
+	tm := &spyTimer{}
+	calls := 0
+	_, err := Retry(context.Background(),
+		func() (int, error) {
+			calls++
+			if calls <= 4 {
+				return 0, RetryAfter(150*time.Millisecond, errors.New("rate limited"))
+			}
+			return 1, nil
+		},
+		WithBackOff(bo),
+		WithMaxElapsedTime(0),
+		withTimer(tm),
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []time.Duration{
+		150 * time.Millisecond, // max(policy 100ms, server 150ms)
+		200 * time.Millisecond, // policy overtakes the server
+		400 * time.Millisecond,
+		800 * time.Millisecond,
+	}
+	if len(tm.starts) != len(want) {
+		t.Fatalf("timer waits = %v, want %v", tm.starts, want)
+	}
+	for i := range want {
+		if tm.starts[i] != want[i] {
+			t.Errorf("wait %d = %v, want %v", i, tm.starts[i], want[i])
+		}
 	}
 }
 
@@ -697,21 +780,101 @@ func TestRetryAfterNegativeDuration(t *testing.T) {
 	}
 }
 
-func TestRetryAfterNegativeDurationWaitsZero(t *testing.T) {
-	calls := 0
-	tm := &spyTimer{}
-	_, err := Retry(context.Background(), func() (int, error) {
-		calls++
-		if calls > 1 {
-			return 1, nil
-		}
-		return 0, RetryAfter(Stop, errors.New("rate limited"))
-	}, withTimer(tm))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func TestRetryAfterNonPositiveDurationUsesBackOff(t *testing.T) {
+	// A zero (or negative) Retry-After value must not turn the loop into a
+	// busy loop: it imposes no lower bound, so the policy's delay still applies.
+	const policyWait = time.Second
+	for _, after := range []time.Duration{0, -time.Hour, Stop} {
+		t.Run(after.String(), func(t *testing.T) {
+			calls := 0
+			tm := &spyTimer{}
+			_, err := Retry(context.Background(), func() (int, error) {
+				calls++
+				if calls > 1 {
+					return 1, nil
+				}
+				return 0, RetryAfter(after, errors.New("rate limited"))
+			}, WithBackOff(NewConstantBackOff(policyWait)), withTimer(tm))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(tm.starts) != 1 || tm.starts[0] != policyWait {
+				t.Errorf("waits = %v, want a single wait of %v", tm.starts, policyWait)
+			}
+		})
 	}
-	if len(tm.starts) != 1 || tm.starts[0] != 0 {
-		t.Errorf("waits = %v, want a single wait of 0", tm.starts)
+}
+
+func TestRetryAfterBudgetKeepsRateLimitCause(t *testing.T) {
+	// The elapsed-time budget and the rate-limit stop reason are separate:
+	// Cause reports the budget, LastErr keeps the error that triggered the
+	// RetryAfter. The requested delay must not bypass the budget.
+	rateErr := errors.New("rate limited")
+
+	t.Run("with cause", func(t *testing.T) {
+		tm := &spyTimer{}
+		calls := 0
+		_, err := Retry(context.Background(),
+			func() (int, error) {
+				calls++
+				return 0, RetryAfter(time.Hour, rateErr)
+			},
+			WithBackOff(NewConstantBackOff(time.Second)),
+			WithMaxElapsedTime(time.Minute),
+			withTimer(tm),
+		)
+		if !errors.Is(err, ErrMaxElapsedTime) {
+			t.Fatalf("error = %v, want ErrMaxElapsedTime", err)
+		}
+		re := AsRetryError(err)
+		if re == nil || re.Cause != ErrMaxElapsedTime {
+			t.Fatalf("RetryError = %v, want Cause ErrMaxElapsedTime", re)
+		}
+		if re.LastErr != rateErr {
+			t.Errorf("LastErr = %v, want the rate-limit error %v", re.LastErr, rateErr)
+		}
+		if calls != 1 || len(tm.starts) != 0 {
+			t.Errorf("calls = %d, waits = %v; want one call and no wait", calls, tm.starts)
+		}
+	})
+
+	t.Run("without cause keeps RetryAfterError", func(t *testing.T) {
+		tm := &spyTimer{}
+		_, err := Retry(context.Background(),
+			func() (int, error) { return 0, RetryAfter(time.Hour, nil) },
+			WithBackOff(NewConstantBackOff(time.Second)),
+			WithMaxElapsedTime(time.Minute),
+			withTimer(tm),
+		)
+		if !errors.Is(err, ErrMaxElapsedTime) {
+			t.Fatalf("error = %v, want ErrMaxElapsedTime", err)
+		}
+		re := AsRetryError(err)
+		if re == nil || re.Cause != ErrMaxElapsedTime {
+			t.Fatalf("RetryError = %v, want Cause ErrMaxElapsedTime", re)
+		}
+		var rae *RetryAfterError
+		if !errors.As(re.LastErr, &rae) {
+			t.Errorf("LastErr = %T, want *RetryAfterError", re.LastErr)
+		}
+	})
+}
+
+func TestRetryAfterBudgetAppliesToPolicyDelay(t *testing.T) {
+	// A short Retry-After lower bound must not hide a longer policy delay that
+	// would overrun the budget.
+	tm := &spyTimer{}
+	_, err := Retry(context.Background(),
+		func() (int, error) { return 0, RetryAfter(time.Second, errors.New("rate limited")) },
+		WithBackOff(NewConstantBackOff(time.Minute)),
+		WithMaxElapsedTime(time.Second),
+		withTimer(tm),
+	)
+	if !errors.Is(err, ErrMaxElapsedTime) {
+		t.Fatalf("error = %v, want ErrMaxElapsedTime", err)
+	}
+	if len(tm.starts) != 0 {
+		t.Errorf("waits = %v, want no wait", tm.starts)
 	}
 }
 

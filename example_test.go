@@ -33,8 +33,8 @@ func ExampleRetry() {
 		}
 		defer resp.Body.Close()
 
-		// If we are being rate limited, return a RetryAfter to specify how long to wait.
-		// This will also reset the backoff policy.
+		// If we are being rate limited, return a RetryAfter to set a lower bound
+		// on how long to wait. The backoff policy keeps growing independently.
 		if resp.StatusCode == http.StatusTooManyRequests {
 			seconds, err := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 64)
 			if err == nil {

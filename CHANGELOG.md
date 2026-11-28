@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `RetryAfterError` is now a lower bound on the next wait: `Retry` waits for the longer of the requested duration and the backoff policy's delay, and no longer resets the policy. Repeated rate limits therefore keep backing off instead of pinning the wait at the advertised `Retry-After` value.
+- A non-positive `RetryAfter` duration imposes no lower bound, so a server sending `Retry-After: 0` can no longer turn the retry loop into a busy loop.
+- The elapsed-time budget is still enforced independently: when a rate-limit wait would overrun it, `Cause` is `ErrMaxElapsedTime` and `LastErr` keeps the rate-limit error.
+
 ## [7.0.3] - 2026-11-01
 
 ### Fixed

@@ -11,7 +11,7 @@ const DefaultMaxElapsedTime = 15 * time.Minute
 
 // Operation is the function [Retry] calls. It is invoked at least once and may be
 // retried on error. Return a [Permanent] error to stop retrying immediately, or a
-// [RetryAfterError] to control the delay before the next attempt.
+// [RetryAfterError] to set a lower bound on the delay before the next attempt.
 type Operation[T any] func() (T, error)
 
 // Notify is called after a failed attempt that will be retried, with the
@@ -141,7 +141,7 @@ func Retry[T any](ctx context.Context, operation Operation[T], opts ...RetryOpti
 			return res, &RetryError{LastErr: perm.err, Cause: ErrPermanent}
 		}
 
-		// A RetryAfterError carries the delay before the next attempt; if it also
+		// A RetryAfterError carries a lower bound on the next delay; if it also
 		// carries an underlying error, that is the meaningful error to report as
 		// LastErr should retrying stop (mirrors how a permanent error surfaces its
 		// inner error). errors.As matches it whether returned directly or wrapped.
@@ -168,14 +168,17 @@ func Retry[T any](ctx context.Context, operation Operation[T], opts ...RetryOpti
 			return res, &RetryError{LastErr: lastErr, Cause: ErrExhausted}
 		}
 
-		// Reset backoff if a RetryAfterError requested a specific delay.
-		if retryAfter != nil {
+		// A RetryAfterError is a lower bound on the delay, not a replacement for
+		// the policy's delay: never retry before the server asked, but let the
+		// policy keep growing so repeated rate limits cannot pin the wait at a
+		// constant value. A non-positive duration imposes no lower bound.
+		if retryAfter != nil && retryAfter.Duration > next {
 			next = retryAfter.Duration
-			args.BackOff.Reset()
 		}
 
-		// A negative delay (e.g. a Retry-After date already in the past) means retry now.
-		// Clamp it so it cannot stretch the elapsed-time budget.
+		// A negative delay from a custom policy means retry now; clamp it so it
+		// cannot stretch the elapsed-time budget. Negative RetryAfter values are
+		// ignored above and never shorten the policy's delay.
 		if next < 0 {
 			next = 0
 		}

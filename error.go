@@ -99,14 +99,24 @@ func (e *permanent) Unwrap() error { return e.err }
 // with [errors.Is] even before [Retry] converts it into a [RetryError].
 func (e *permanent) Is(target error) bool { return target == ErrPermanent }
 
-// RetryAfterError signals that the operation should be retried after the given
-// duration. When an operation returns one (directly or wrapped), [Retry] waits
-// that duration before the next attempt and resets the backoff policy, so the
-// backoff sequence restarts afterward.
+// RetryAfterError signals that the operation should not be retried before the
+// given duration has elapsed. When an operation returns one (directly or
+// wrapped), [Retry] uses the duration as a lower bound on the next wait: it
+// waits for the longer of the duration and the delay from the backoff policy.
+// The policy is not reset, so its delay keeps growing across rate-limited
+// attempts instead of being pinned to the value the server advertises.
+//
+// A zero or negative duration imposes no lower bound; the policy's delay is
+// used instead. This prevents a server that sends Retry-After: 0 from turning
+// the retry loop into a busy loop.
 //
 // The backoff policy still decides whether to retry at all.
 // If its [BackOff.NextBackOff] returns [Stop], [Retry] stops with [ErrExhausted] and the requested delay is ignored.
 // Limits set with [WithMaxTries] and [WithMaxElapsedTime] apply as usual.
+// In particular, the elapsed-time budget is still checked against the delay
+// [Retry] would actually wait. If that delay would overrun the budget, [Retry]
+// stops with [ErrMaxElapsedTime], while [RetryError.LastErr] still carries the
+// rate-limit error (or the [RetryAfterError] itself when no cause was given).
 //
 // The error that triggered the wait (passed to [RetryAfter]) is available via
 // Unwrap, so [errors.Is] and [errors.As] see through the RetryAfterError. If
@@ -118,9 +128,10 @@ type RetryAfterError struct {
 	err      error
 }
 
-// RetryAfter returns a [RetryAfterError] that tells [Retry] to wait the given
-// duration before the next attempt. cause is the error that triggered the
-// wait; it is preserved as [RetryError.LastErr] if retrying stops. Pass a non-nil
+// RetryAfter returns a [RetryAfterError] that tells [Retry] not to retry before
+// d has elapsed. The duration is a lower bound: [Retry] waits the longer of d
+// and the backoff policy's delay. cause is the error that triggered the wait;
+// it is preserved as [RetryError.LastErr] if retrying stops. Pass a non-nil
 // cause so the failure reason is not lost; nil is allowed but discouraged.
 func RetryAfter(d time.Duration, cause error) error {
 	return &RetryAfterError{
